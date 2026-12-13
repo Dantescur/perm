@@ -52,10 +52,15 @@ pub fn render(r: &Report) {
                 DenyReason::Traversal => "DENIED (traversal)",
                 DenyReason::Permission => "DENIED (permission)",
                 DenyReason::StickyBit => "DENIED (sticky bit)",
+                DenyReason::Mount => "DENIED (mount)",
                 DenyReason::NotFound => "DENIED (not found)",
             };
             println!("  {tag} — {rule}");
         }
+    }
+
+    if let Some(layer) = &r.policy_layer {
+        println!("  policy layer: {layer}");
     }
 
     if let Some(c) = &r.cross_check {

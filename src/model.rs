@@ -74,6 +74,8 @@ pub enum DenyReason {
     Permission,
     /// Sticky directory forbids non-owner deletion.
     StickyBit,
+    /// Mount options (`ro` / `noexec`) forbid the operation.
+    Mount,
     /// Path does not exist or was not accessible for stat.
     NotFound,
 }

@@ -14,6 +14,9 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
     // The thing we're testing.
     let meta = match std::fs::metadata(&args.path) {
         Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return explain_stat_permission_denied(args, subject, &e);
+        }
         Err(e) => {
             return Ok(Report::not_found(subject, args.path.clone(), args.op, &e));
         }
@@ -31,7 +34,7 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
     let abs_path = std::path::absolute(&args.path)
         .with_context(|| format!("resolving path {}", args.path.display()))?;
     let parent = abs_path.parent().unwrap_or_else(|| Path::new("/"));
-    let (walk, first_fail) = pathwalk::walk_ancestors(&subject, parent)
+    let walk = pathwalk::walk_ancestors(&subject, parent)
         .with_context(|| format!("walking ancestors of {}", args.path.display()))?;
 
     let mut report = Report {
@@ -41,7 +44,7 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
         decision: Decision::Allowed {
             rule: String::new(),
         }, // placeholder
-        path_walk: walk,
+        path_walk: walk.steps,
         target: None,
         cross_check: None,
         policy_layer: None,
@@ -49,30 +52,8 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
         notes: Vec::new(),
     };
 
-    if let Some(i) = first_fail {
-        let bad = &report.path_walk[i].path.clone();
-        report.decision = Decision::Denied {
-            reason: DenyReason::Traversal,
-            rule: format!(
-                "missing 'x' on {} for {} — cannot traverse to target",
-                bad.display(),
-                subject_label(&subject),
-            ),
-        };
-        if args.fix_suggestions != FixSuggestions::Never {
-            report.fix = Some(FixSuggestion {
-                command: Some(format!(
-                    "setfacl -m u:{}:x {}",
-                    subject_acl_spec(&subject),
-                    bad.display()
-                )),
-                caveats: vec![
-                    "Prefer setfacl over `chmod o+x` — the latter widens access for every user."
-                        .into(),
-                ],
-                suppressed: false,
-            });
-        }
+    if let Some(i) = walk.first_fail {
+        apply_traversal_denial(&mut report, &subject, i, args.fix_suggestions);
         return Ok(report);
     }
 
@@ -104,13 +85,54 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
     let (verdict, masked_by_acl, effective_mask) =
         eval_access(target.acl.as_ref(), &subject, uid, gid, mode, need);
 
+    let mount = inspect_mount_flags(&args.path);
+    let ro_blocks = mount.is_some_and(|m| m.read_only)
+        && matches!(args.op, Operation::Write | Operation::Delete);
+    let noexec_blocks =
+        mount.is_some_and(|m| m.noexec) && !is_dir && matches!(args.op, Operation::Execute);
+    if ro_blocks {
+        report.policy_layer = Some("mount (ro)".into());
+    } else if noexec_blocks {
+        report.policy_layer = Some("mount (noexec)".into());
+    }
+
     // Cross-check with faccessat when we're explaining the current user.
+    // faccessat enforces ST_RDONLY (EROFS), whereas noexec and sticky deletion
+    // are enforced at execve/unlink time rather than by faccessat.
     if subject.is_current_user {
-        report.cross_check = Some(cross_check(&args.path, need, &verdict));
+        let model_for_faccessat = verdict.allowed && !ro_blocks;
+        report.cross_check = Some(cross_check(&args.path, need, model_for_faccessat));
     }
 
     if verdict.allowed {
-        if sticky && is_dir && matches!(args.op, Operation::Delete) && subject.uid != 0 && subject.uid != uid {
+        if ro_blocks || noexec_blocks {
+            let mount_reason = if ro_blocks {
+                "filesystem is mounted read-only (ro)"
+            } else {
+                "filesystem is mounted noexec"
+            };
+            let (fix, fix_notes) = suggest_fix(&FixContext {
+                subject: &subject,
+                path: &args.path,
+                target: &target,
+                op: args.op,
+                policy: args.fix_suggestions,
+                deny_reason: Some(&DenyReason::Mount),
+                masked_by_acl,
+                effective_mask,
+            });
+            report.decision = Decision::Denied {
+                reason: DenyReason::Mount,
+                rule: format!("{}; {mount_reason}", verdict.detail),
+            };
+            report.fix = fix;
+            report.notes.extend(fix_notes);
+        } else if sticky
+            && is_dir
+            && matches!(args.op, Operation::Delete)
+            && subject.uid != 0
+            && subject.uid != uid
+        {
             let (fix, fix_notes) = suggest_fix(&FixContext {
                 subject: &subject,
                 path: &args.path,
@@ -152,6 +174,17 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
         };
         report.fix = fix;
         report.notes.extend(fix_notes);
+        if ro_blocks {
+            report.notes.push(
+                "Filesystem is mounted read-only; writes will still fail even if permissions are granted."
+                    .into(),
+            );
+        } else if noexec_blocks {
+            report.notes.push(
+                "Filesystem is mounted noexec; executing this file will still fail even if x is granted."
+                    .into(),
+            );
+        }
     }
 
     if is_dir && matches!(args.op, Operation::Read) {
@@ -197,6 +230,103 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
     }
 
     Ok(report)
+}
+
+fn explain_stat_permission_denied(
+    args: &ExplainArgs,
+    subject: Subject,
+    err: &std::io::Error,
+) -> Result<Report> {
+    let abs_path = std::path::absolute(&args.path)
+        .with_context(|| format!("resolving path {}", args.path.display()))?;
+    let parent = abs_path.parent().unwrap_or_else(|| Path::new("/"));
+    let walk = pathwalk::walk_ancestors(&subject, parent)
+        .with_context(|| format!("walking ancestors of {}", args.path.display()))?;
+
+    if let Some(i) = walk.first_fail {
+        let mut report = Report {
+            subject: subject.clone(),
+            path: args.path.clone(),
+            operation: args.op,
+            decision: Decision::Allowed {
+                rule: String::new(),
+            },
+            path_walk: walk.steps,
+            target: None,
+            cross_check: None,
+            policy_layer: None,
+            fix: None,
+            notes: Vec::new(),
+        };
+        apply_traversal_denial(&mut report, &subject, i, args.fix_suggestions);
+        return Ok(report);
+    }
+
+    let mut report = Report::not_found(subject, args.path.clone(), args.op, err);
+    report.path_walk = walk.steps;
+    if let Some(stopped) = walk.stopped_permission_denied {
+        report.notes.push(format!(
+            "Current process hit PermissionDenied at {} (run with sufficient privileges to inspect deeper).",
+            stopped.display()
+        ));
+    } else {
+        report.notes.push(
+            "Current process hit PermissionDenied on stat (possibly across a symlink target or MAC policy)."
+                .into(),
+        );
+    }
+    Ok(report)
+}
+
+fn apply_traversal_denial(
+    report: &mut Report,
+    subject: &Subject,
+    fail_idx: usize,
+    policy: FixSuggestions,
+) {
+    let bad = report.path_walk[fail_idx].path.clone();
+    report.decision = Decision::Denied {
+        reason: DenyReason::Traversal,
+        rule: format!(
+            "missing 'x' on {} for {} — cannot traverse to target",
+            bad.display(),
+            subject_label(subject),
+        ),
+    };
+    if policy != FixSuggestions::Never {
+        report.fix = Some(FixSuggestion {
+            command: Some(format!(
+                "setfacl -m u:{}:x {}",
+                subject_acl_spec(subject),
+                bad.display()
+            )),
+            caveats: vec![
+                "Prefer setfacl over `chmod o+x` — the latter widens access for every user."
+                    .into(),
+            ],
+            suppressed: false,
+        });
+    }
+}
+
+#[derive(Copy, Clone)]
+struct MountFlags {
+    read_only: bool,
+    noexec: bool,
+}
+
+fn inspect_mount_flags(path: &Path) -> Option<MountFlags> {
+    let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    let rc = unsafe { libc::statvfs(cpath.as_ptr(), vfs.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    let flags = unsafe { vfs.assume_init() }.f_flag;
+    Some(MountFlags {
+        read_only: (flags & libc::ST_RDONLY) != 0,
+        noexec: (flags & libc::ST_NOEXEC) != 0,
+    })
 }
 
 pub struct PermResult {
@@ -303,7 +433,7 @@ pub fn subject_acl_spec(s: &Subject) -> String {
     }
 }
 
-fn cross_check(path: &Path, need: i32, model: &PermResult) -> CrossCheck {
+fn cross_check(path: &Path, need: i32, model_allowed: bool) -> CrossCheck {
     let cpath = match std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
         Ok(c) => c,
         Err(_) => {
@@ -324,7 +454,7 @@ fn cross_check(path: &Path, need: i32, model: &PermResult) -> CrossCheck {
     };
     let os_err = (rc != 0).then(std::io::Error::last_os_error);
     let kernel_ok = rc == 0;
-    let agrees = kernel_ok == model.allowed;
+    let agrees = kernel_ok == model_allowed;
     let errno = if !agrees {
         os_err.as_ref().and_then(std::io::Error::raw_os_error)
     } else {
@@ -346,7 +476,7 @@ fn cross_check(path: &Path, need: i32, model: &PermResult) -> CrossCheck {
             format!(
                 "faccessat says {}{err_suffix}, model says {} — possible MAC layer or model bug",
                 if kernel_ok { "allowed" } else { "denied" },
-                if model.allowed { "allowed" } else { "denied" },
+                if model_allowed { "allowed" } else { "denied" },
             )
         },
     }
@@ -374,6 +504,16 @@ fn suggest_fix(ctx: &FixContext<'_>) -> (Option<FixSuggestion>, Vec<String>) {
         masked_by_acl,
         effective_mask,
     } = *ctx;
+
+    if matches!(deny_reason, Some(DenyReason::Mount)) {
+        return (
+            None,
+            vec![
+                "Mount options (ro/noexec) cannot be bypassed with chmod or setfacl; remount or move the target to a writable/executable filesystem."
+                    .into(),
+            ],
+        );
+    }
 
     if matches!(deny_reason, Some(DenyReason::StickyBit)) {
         return (
@@ -955,5 +1095,77 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn explain_reports_traversal_when_parent_eacces_blocks_stat() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::getuid() } == 0 {
+            eprintln!("skipping explain_reports_traversal_when_parent_eacces_blocks_stat: running as root");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("perm-eacces-test-{}", std::process::id()));
+        let sub = dir.join("sub");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub).expect("create nested temp dir");
+        std::fs::write(sub.join("secret"), b"x").expect("write nested file");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 temp dir");
+
+        let report = explain(&ExplainArgs {
+            path: sub.join("secret"),
+            as_user: None,
+            op: Operation::Read,
+            json: false,
+            fix_suggestions: FixSuggestions::Safe,
+        });
+
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let report = report.expect("explain blocked nested path should succeed");
+        assert!(matches!(
+            report.decision,
+            Decision::Denied {
+                reason: DenyReason::Traversal,
+                ref rule,
+            } if rule.contains(&dir.display().to_string())
+        ));
+    }
+
+    #[test]
+    fn mount_flags_and_mount_fix_branch_work() {
+        let proc_flags = inspect_mount_flags(Path::new("/proc")).expect("statvfs /proc");
+        assert!(proc_flags.noexec);
+
+        let s = test_subject(1000, 1000, vec![1000]);
+        let target = TargetDetail {
+            mode: libc::S_IFREG | 0o755,
+            owner_uid: 1000,
+            group_gid: 1000,
+            posix: PosixBits {
+                owner: 7,
+                group: 5,
+                other: 5,
+            },
+            is_dir: false,
+            sticky: false,
+            setgid: false,
+            acl: None,
+        };
+        let (fix, notes) = suggest_fix(&FixContext {
+            subject: &s,
+            path: Path::new("/mnt/ro/file"),
+            target: &target,
+            op: Operation::Write,
+            policy: FixSuggestions::Safe,
+            deny_reason: Some(&DenyReason::Mount),
+            masked_by_acl: false,
+            effective_mask: None,
+        });
+        assert!(fix.is_none());
+        assert!(notes.iter().any(|n| n.contains("Mount options (ro/noexec)")));
     }
 }

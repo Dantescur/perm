@@ -4,15 +4,19 @@ use crate::acl::read_acl;
 use crate::model::{PathStep, Subject};
 use crate::resolve::eval_access;
 
+pub struct WalkResult {
+    pub steps: Vec<PathStep>,
+    pub first_fail: Option<usize>,
+    pub stopped_permission_denied: Option<PathBuf>,
+}
+
 /// Walk ancestors from `/` down to `dir`, checking `x` for the subject.
-/// Returns the steps and the index of the first failure, if any.
-pub fn walk_ancestors(
-    subject: &Subject,
-    dir: &Path,
-) -> std::io::Result<(Vec<PathStep>, Option<usize>)> {
+/// Stops cleanly if the current process hits `PermissionDenied` on a deeper component.
+pub fn walk_ancestors(subject: &Subject, dir: &Path) -> std::io::Result<WalkResult> {
     let abs_dir = std::path::absolute(dir)?;
     let mut steps = Vec::new();
     let mut first_fail = None;
+    let mut stopped_permission_denied = None;
     let mut acc = PathBuf::from("/");
 
     // Always include root.
@@ -23,9 +27,19 @@ pub fn walk_ancestors(
             continue;
         }
         acc.push(comp);
-        push_step(subject, &acc, &mut steps, &mut first_fail)?;
+        if let Err(e) = push_step(subject, &acc, &mut steps, &mut first_fail) {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                stopped_permission_denied = Some(acc);
+                break;
+            }
+            return Err(e);
+        }
     }
-    Ok((steps, first_fail))
+    Ok(WalkResult {
+        steps,
+        first_fail,
+        stopped_permission_denied,
+    })
 }
 
 fn push_step(
