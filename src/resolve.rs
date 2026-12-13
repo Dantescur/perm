@@ -787,8 +787,19 @@ mod tests {
         );
     }
 
+    fn have_setfacl() -> bool {
+        std::process::Command::new("setfacl")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+
     #[test]
     fn explain_sticky_dir_downgrades_delete_for_non_owner() {
+        if unsafe { libc::getuid() } == 0 {
+            eprintln!("skipping explain_sticky_dir_downgrades_delete_for_non_owner: running as root");
+            return;
+        }
         // /tmp is sticky (1777) and root-owned.
         let report = explain(&ExplainArgs {
             path: PathBuf::from("/tmp"),
@@ -798,20 +809,23 @@ mod tests {
             fix_suggestions: FixSuggestions::Safe,
         })
         .expect("explain /tmp should succeed");
-        if report.subject.uid != 0 {
-            assert!(matches!(
-                report.decision,
-                Decision::Denied {
-                    reason: DenyReason::StickyBit,
-                    ..
-                }
-            ));
-        }
+        assert!(matches!(
+            report.decision,
+            Decision::Denied {
+                reason: DenyReason::StickyBit,
+                ..
+            }
+        ));
     }
 
     #[test]
     fn explain_reads_real_setfacl_acl_and_agrees_with_faccessat() {
         use std::os::unix::fs::PermissionsExt;
+
+        if !have_setfacl() {
+            eprintln!("skipping explain_reads_real_setfacl_acl_and_agrees_with_faccessat: setfacl not available");
+            return;
+        }
 
         let file = std::env::temp_dir().join(format!("perm-acl-test-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&file);
@@ -891,6 +905,11 @@ mod tests {
     #[test]
     fn owner_named_acl_does_not_mask_owner_on_linux() {
         use std::os::unix::fs::PermissionsExt;
+
+        if !have_setfacl() {
+            eprintln!("skipping owner_named_acl_does_not_mask_owner_on_linux: setfacl not available");
+            return;
+        }
 
         let file =
             std::env::temp_dir().join(format!("perm-owner-acl-test-{}.txt", std::process::id()));
