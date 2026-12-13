@@ -47,6 +47,8 @@ pub enum DenyReason {
     Traversal,
     /// The target's permission bits / ACL deny the operation.
     Permission,
+    /// Sticky directory forbids non-owner deletion.
+    StickyBit,
     /// Path does not exist or was not accessible for stat.
     NotFound,
 }
@@ -67,7 +69,7 @@ pub struct TargetDetail {
     pub is_dir: bool,
     pub sticky: bool,
     pub setgid: bool,
-    // acl: Option<crate::acl::Acl>  — added in step 2
+    pub acl: Option<crate::acl::Acl>,
 }
 
 #[derive(Debug, Serialize)]

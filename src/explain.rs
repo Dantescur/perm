@@ -1,3 +1,5 @@
+use crate::acl::{AclEntry, AclTag, format_rwx};
+use crate::groups::{lookup_group_name, lookup_user_name};
 use crate::model::{Decision, DenyReason, Report};
 use crate::resolve::subject_label;
 
@@ -30,6 +32,16 @@ pub fn render(r: &Report) {
             "          owner={:03o} group={:03o} other={:03o}",
             t.posix.owner, t.posix.group, t.posix.other,
         );
+        if let Some(acl) = &t.acl {
+            println!(
+                "          acl ({} entries, mask={}):",
+                acl.entries.len(),
+                if acl.has_mask { "yes" } else { "no" },
+            );
+            for entry in &acl.entries {
+                println!("            {}", format_acl_entry(entry));
+            }
+        }
     }
 
     println!();
@@ -39,6 +51,7 @@ pub fn render(r: &Report) {
             let tag = match reason {
                 DenyReason::Traversal => "DENIED (traversal)",
                 DenyReason::Permission => "DENIED (permission)",
+                DenyReason::StickyBit => "DENIED (sticky bit)",
                 DenyReason::NotFound => "DENIED (not found)",
             };
             println!("  {tag} — {rule}");
@@ -59,5 +72,29 @@ pub fn render(r: &Report) {
 
     for note in &r.notes {
         println!("  note: {note}");
+    }
+}
+
+fn format_acl_entry(entry: &AclEntry) -> String {
+    let perms = format_rwx(entry.perms);
+    match entry.tag {
+        AclTag::UserObj => format!("user::{perms}"),
+        AclTag::User => {
+            let uid = entry.id.unwrap_or(0);
+            match lookup_user_name(uid) {
+                Some(name) => format!("user:{name}({uid}):{perms}"),
+                None => format!("user:{uid}:{perms}"),
+            }
+        }
+        AclTag::GroupObj => format!("group::{perms}"),
+        AclTag::Group => {
+            let gid = entry.id.unwrap_or(0);
+            match lookup_group_name(gid) {
+                Some(name) => format!("group:{name}({gid}):{perms}"),
+                None => format!("group:{gid}:{perms}"),
+            }
+        }
+        AclTag::Mask => format!("mask::{perms}"),
+        AclTag::Other => format!("other::{perms}"),
     }
 }

@@ -1,7 +1,8 @@
 use std::path::{Path, PathBuf};
 
+use crate::acl::read_acl;
 use crate::model::{PathStep, Subject};
-use crate::resolve::effective_perm;
+use crate::resolve::eval_access;
 
 /// Walk ancestors from `/` down to `dir`, checking `x` for the subject.
 /// Returns the steps and the index of the first failure, if any.
@@ -38,7 +39,8 @@ fn push_step(
     let uid = std::os::unix::fs::MetadataExt::uid(&meta);
     let gid = std::os::unix::fs::MetadataExt::gid(&meta);
 
-    let x = effective_perm(subject, uid, gid, mode, libc::X_OK);
+    let acl = read_acl(p).ok().flatten();
+    let (x, _, _) = eval_access(acl.as_ref(), subject, uid, gid, mode, libc::X_OK);
     let have = x.allowed;
     if !have && first_fail.is_none() {
         *first_fail = Some(steps.len());
