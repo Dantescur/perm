@@ -30,7 +30,7 @@ pub struct AclEntry {
     pub perms: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AclTag {
     UserObj,
@@ -181,6 +181,10 @@ pub fn decide(
     file_gid: u32,
     need: i32,
 ) -> Option<AclVerdict> {
+    // Linux fs/posix_acl.c (`posix_acl_permission`) checks `ACL_USER_OBJ` before
+    // `ACL_USER` and does not apply `ACL_MASK` to `ACL_USER_OBJ`. Even if a named
+    // `ACL_USER` entry exists for the owner's uid, `ACL_USER_OBJ` (owner mode bits)
+    // still governs owner access unmasked.
     if subject.uid == 0 || subject.uid == file_uid {
         return None;
     }
@@ -218,7 +222,8 @@ pub fn decide(
     }
 
     // 2. Group entries: owning group (ACL_GROUP_OBJ) and matching named groups (ACL_GROUP).
-    let matching_groups: Vec<&AclEntry> = acl
+    // Sort deterministically by (tag, id) so tie-breaking on multiple matching groups is stable.
+    let mut matching_groups: Vec<&AclEntry> = acl
         .entries
         .iter()
         .filter(|e| match e.tag {
@@ -227,6 +232,7 @@ pub fn decide(
             _ => false,
         })
         .collect();
+    matching_groups.sort_by_key(|e| (e.tag, e.id));
 
     if !matching_groups.is_empty() {
         if let Some(entry) = matching_groups
@@ -447,5 +453,35 @@ mod tests {
         // Other user 3000 falls through to POSIX other.
         let other = subject(3000, vec![3000]);
         assert!(decide(&acl, &other, 999, 2000, libc::R_OK).is_none());
+    }
+
+    #[test]
+    fn decide_sorts_matching_groups_deterministically() {
+        let mk_acl = |entries: Vec<AclEntry>| Acl {
+            has_mask: true,
+            entries,
+        };
+        let g1 = AclEntry {
+            tag: AclTag::Group,
+            id: Some(2000),
+            perms: 4,
+        };
+        let g2 = AclEntry {
+            tag: AclTag::Group,
+            id: Some(3000),
+            perms: 4,
+        };
+        let mask = AclEntry {
+            tag: AclTag::Mask,
+            id: None,
+            perms: 4,
+        };
+        let s = subject(1000, vec![1000, 2000, 3000]);
+
+        let v1 = decide(&mk_acl(vec![g2.clone(), g1.clone(), mask.clone()]), &s, 999, 999, libc::W_OK)
+            .expect("group match");
+        let v2 = decide(&mk_acl(vec![g1, g2, mask]), &s, 999, 999, libc::W_OK)
+            .expect("group match");
+        assert_eq!(v1.detail, v2.detail);
     }
 }

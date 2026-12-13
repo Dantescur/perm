@@ -124,6 +124,16 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
 
     if verdict.allowed {
         if sticky && is_dir && matches!(args.op, Operation::Delete) && subject.uid != 0 && subject.uid != uid {
+            let (fix, fix_notes) = suggest_fix(&FixContext {
+                subject: &subject,
+                path: &args.path,
+                target: &target,
+                op: args.op,
+                policy: args.fix_suggestions,
+                deny_reason: Some(&DenyReason::StickyBit),
+                masked_by_acl,
+                effective_mask,
+            });
             report.decision = Decision::Denied {
                 reason: DenyReason::StickyBit,
                 rule: format!(
@@ -131,6 +141,8 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
                     verdict.detail
                 ),
             };
+            report.fix = fix;
+            report.notes.extend(fix_notes);
         } else {
             report.decision = Decision::Allowed {
                 rule: verdict.detail,
@@ -143,6 +155,7 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
             target: &target,
             op: args.op,
             policy: args.fix_suggestions,
+            deny_reason: Some(&DenyReason::Permission),
             masked_by_acl,
             effective_mask,
         });
@@ -358,6 +371,7 @@ struct FixContext<'a> {
     target: &'a TargetDetail,
     op: Operation,
     policy: FixSuggestions,
+    deny_reason: Option<&'a DenyReason>,
     masked_by_acl: bool,
     effective_mask: Option<u8>,
 }
@@ -369,9 +383,20 @@ fn suggest_fix(ctx: &FixContext<'_>) -> (Option<Fix>, Vec<String>) {
         target,
         op,
         policy,
+        deny_reason,
         masked_by_acl,
         effective_mask,
     } = *ctx;
+
+    if matches!(deny_reason, Some(DenyReason::StickyBit)) {
+        return (
+            None,
+            vec![
+                "No chmod/setfacl on the directory can bypass the sticky bit for entries owned by others; only the entry owner, directory owner, or root can delete them."
+                    .into(),
+            ],
+        );
+    }
 
     // Never guess for root — root's denial is either no-x-file or MAC.
     if subject.uid == 0 || policy == FixSuggestions::Never {
@@ -543,6 +568,7 @@ mod tests {
             target: &owned,
             op: Operation::Execute,
             policy: FixSuggestions::Safe,
+            deny_reason: Some(&DenyReason::Permission),
             masked_by_acl: false,
             effective_mask: None,
         });
@@ -571,6 +597,7 @@ mod tests {
             target: &shadow,
             op: Operation::Read,
             policy: FixSuggestions::Safe,
+            deny_reason: Some(&DenyReason::Permission),
             masked_by_acl: false,
             effective_mask: None,
         });
@@ -583,6 +610,7 @@ mod tests {
             target: &shadow,
             op: Operation::Read,
             policy: FixSuggestions::Dangerous,
+            deny_reason: Some(&DenyReason::Permission),
             masked_by_acl: false,
             effective_mask: None,
         });
@@ -597,6 +625,7 @@ mod tests {
             target: &owned,
             op: Operation::Execute,
             policy: FixSuggestions::Never,
+            deny_reason: Some(&DenyReason::Permission),
             masked_by_acl: false,
             effective_mask: None,
         });
@@ -623,6 +652,7 @@ mod tests {
             target: &masked_target,
             op: Operation::Write,
             policy: FixSuggestions::Safe,
+            deny_reason: Some(&DenyReason::Permission),
             masked_by_acl: true,
             effective_mask: Some(4),
         });
@@ -633,6 +663,23 @@ mod tests {
                 .caveats
                 .iter()
                 .any(|c| c.contains("setfacl -m m::rw /tmp/masked"))
+        );
+
+        let (sticky_fix, sticky_notes) = suggest_fix(&FixContext {
+            subject: &s,
+            path: Path::new("/tmp"),
+            target: &masked_target,
+            op: Operation::Delete,
+            policy: FixSuggestions::Safe,
+            deny_reason: Some(&DenyReason::StickyBit),
+            masked_by_acl: false,
+            effective_mask: None,
+        });
+        assert!(sticky_fix.is_none());
+        assert!(
+            sticky_notes
+                .iter()
+                .any(|n| n.contains("No chmod/setfacl on the directory can bypass the sticky bit"))
         );
     }
 
@@ -837,6 +884,44 @@ mod tests {
         let fix = nobody_write.fix.expect("fix for masked ACL denial");
         assert!(fix.command.starts_with("setfacl -m u:"));
         assert!(fix.caveats.iter().any(|c| c.contains("setfacl -m m::rw")));
+
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn owner_named_acl_does_not_mask_owner_on_linux() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let file =
+            std::env::temp_dir().join(format!("perm-owner-acl-test-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        std::fs::write(&file, b"hello").expect("write temp file");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 700 temp file");
+
+        let uid = unsafe { libc::getuid() };
+        let status = std::process::Command::new("setfacl")
+            .args(["-m", &format!("u:{uid}:rwx"), "-m", "m::r"])
+            .arg(&file)
+            .status()
+            .expect("run setfacl");
+        assert!(status.success(), "setfacl failed");
+
+        let write_report = explain(&ExplainArgs {
+            path: file.clone(),
+            as_user: None,
+            op: Operation::Write,
+            json: false,
+            fix_suggestions: FixSuggestions::Safe,
+        })
+        .expect("explain write on owner named-acl file");
+        assert!(write_report.decision.is_allowed());
+        assert!(
+            write_report
+                .cross_check
+                .as_ref()
+                .is_some_and(|c| c.faccessat_agrees)
+        );
 
         let _ = std::fs::remove_file(&file);
     }

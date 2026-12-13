@@ -40,7 +40,7 @@ impl Decision {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DenyReason {
     /// A parent directory lacks `x` for the subject.
