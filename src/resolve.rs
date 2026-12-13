@@ -1,0 +1,615 @@
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use crate::acl;
+use crate::cli::{ExplainArgs, FixSuggestions, Operation};
+use crate::groups;
+use crate::model::*;
+use crate::pathwalk;
+
+pub fn explain(args: &ExplainArgs) -> Result<Report> {
+    let subject = groups::resolve_subject(args.as_user.as_deref())?;
+
+    // The thing we're testing.
+    let meta = match std::fs::metadata(&args.path) {
+        Ok(m) => m,
+        Err(e) => {
+            return Ok(Report {
+                subject,
+                path: args.path.clone(),
+                operation: args.op,
+                decision: Decision::Denied {
+                    reason: DenyReason::NotFound,
+                    rule: format!("stat failed: {e}"),
+                },
+                path_walk: Vec::new(),
+                target: None,
+                cross_check: None,
+                policy_layer: None,
+                fix: None,
+                notes: vec!["Path could not be stat'd.".into()],
+            });
+        }
+    };
+
+    if matches!(args.op, Operation::Delete) && !meta.is_dir() {
+        anyhow::bail!(
+            "--op delete applies to a directory, but {} is not a directory",
+            args.path.display()
+        );
+    }
+
+    // Walk ancestors of the *parent* (traversal needs x on every dir
+    // down to and including the parent, not on the target itself).
+    let abs_path = std::path::absolute(&args.path)
+        .with_context(|| format!("resolving path {}", args.path.display()))?;
+    let parent = abs_path.parent().unwrap_or_else(|| Path::new("/"));
+    let (walk, first_fail) = pathwalk::walk_ancestors(&subject, parent)
+        .with_context(|| format!("walking ancestors of {}", args.path.display()))?;
+
+    let mut report = Report {
+        subject: subject.clone(),
+        path: args.path.clone(),
+        operation: args.op,
+        decision: Decision::Allowed {
+            rule: String::new(),
+        }, // placeholder
+        path_walk: walk,
+        target: None,
+        cross_check: None,
+        policy_layer: None,
+        fix: None,
+        notes: Vec::new(),
+    };
+
+    if let Some(i) = first_fail {
+        let bad = &report.path_walk[i].path.clone();
+        report.decision = Decision::Denied {
+            reason: DenyReason::Traversal,
+            rule: format!(
+                "missing 'x' on {} for {} — cannot traverse to target",
+                bad.display(),
+                subject_label(&subject),
+            ),
+        };
+        if args.fix_suggestions != FixSuggestions::Never {
+            report.fix = Some(Fix {
+                command: format!(
+                    "setfacl -m u:{}:x {}",
+                    subject_acl_spec(&subject),
+                    bad.display()
+                ),
+                caveats: vec![
+                    "Prefer setfacl over `chmod o+x` — the latter widens access for every user."
+                        .into(),
+                ],
+            });
+        }
+        return Ok(report);
+    }
+
+    // Target detail.
+    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+    let uid = std::os::unix::fs::MetadataExt::uid(&meta);
+    let gid = std::os::unix::fs::MetadataExt::gid(&meta);
+    let is_dir = meta.is_dir();
+    let sticky = mode & 0o1000 != 0;
+    let setgid = mode & 0o2000 != 0;
+
+    let target = TargetDetail {
+        mode,
+        owner_uid: uid,
+        group_gid: gid,
+        posix: PosixBits {
+            owner: ((mode >> 6) & 7) as u8,
+            group: ((mode >> 3) & 7) as u8,
+            other: (mode & 7) as u8,
+        },
+        is_dir,
+        sticky,
+        setgid,
+    };
+
+    // Step 2 will consult acl::read_acl here, before falling back to POSIX.
+    let _acl = acl::read_acl(&args.path).ok().flatten();
+
+    let need = args.op.required_bit();
+    let verdict = effective_perm(&subject, uid, gid, mode, need);
+
+    // Cross-check with faccessat when we're explaining the current user.
+    if subject.is_current_user {
+        report.cross_check = Some(cross_check(&args.path, need, &verdict));
+    }
+
+    if verdict.allowed {
+        report.decision = Decision::Allowed {
+            rule: verdict.detail,
+        };
+    } else {
+        let (fix, fix_notes) =
+            suggest_fix(&subject, &args.path, &target, args.op, args.fix_suggestions);
+        report.decision = Decision::Denied {
+            reason: DenyReason::Permission,
+            rule: verdict.detail,
+        };
+        report.fix = fix;
+        report.notes.extend(fix_notes);
+    }
+    report.target = Some(target);
+
+    if is_dir && matches!(args.op, Operation::Read) {
+        report.notes.push(
+            "Directory read requires r on this directory; x on this directory is additionally required to access entries within it."
+                .into(),
+        );
+    }
+    if is_dir && !effective_perm(&subject, uid, gid, mode, libc::X_OK).allowed {
+        match args.op {
+            Operation::Read => report.notes.push(format!(
+                "Even if r were granted, access would still require x on {}.",
+                args.path.display()
+            )),
+            Operation::Write => report.notes.push(format!(
+                "Even if w were granted, access would still require x on {}.",
+                args.path.display()
+            )),
+            Operation::Execute | Operation::Delete => {}
+        }
+    }
+    if sticky && is_dir && matches!(args.op, Operation::Delete) {
+        report.notes.push(
+            "Directory has the sticky bit: only the file owner, directory owner, or root can remove entries."
+                .into(),
+        );
+    }
+    if setgid && is_dir {
+        report.notes.push(
+            "Directory is setgid: new files inherit this directory's group; new subdirs inherit setgid."
+                .into(),
+        );
+    }
+    if subject.name.is_none() {
+        report.notes.push(
+            "Subject has no passwd entry; supplementary groups could not be resolved.".into(),
+        );
+    }
+
+    Ok(report)
+}
+
+pub struct PermResult {
+    pub allowed: bool,
+    pub detail: String,
+}
+
+/// The single source of truth for POSIX bit semantics in v1.
+/// Step 2 will layer ACLs *before* this is consulted, but the
+/// owner/group/other fallback stays here.
+pub fn effective_perm(
+    subject: &Subject,
+    file_uid: u32,
+    file_gid: u32,
+    mode: u32,
+    need: i32,
+) -> PermResult {
+    if subject.uid == 0 {
+        // root bypasses DAC (subject to MAC, which we note separately).
+        // Exception: root still needs at least one x bit on a non-directory file to exec it.
+        let is_dir = (mode & libc::S_IFMT) == libc::S_IFDIR;
+        if !is_dir && (need & libc::X_OK != 0) && mode & 0o111 == 0 {
+            return PermResult {
+                allowed: false,
+                detail: "root, but no execute bit is set on any class".into(),
+            };
+        }
+        return PermResult {
+            allowed: true,
+            detail: "root bypasses DAC checks".into(),
+        };
+    }
+
+    let (bits, class_name) = if subject.uid == file_uid {
+        ((mode >> 6) & 7, "owner")
+    } else if subject.groups.contains(&file_gid) {
+        ((mode >> 3) & 7, "group")
+    } else {
+        (mode & 7, "other")
+    };
+
+    let allowed = bits & (need as u32) == (need as u32);
+    let want = op_name(need);
+    PermResult {
+        allowed,
+        detail: format!(
+            "{class_name} class ({:03o}) {} {want} for {}",
+            bits,
+            if allowed { "allows" } else { "denies" },
+            subject_label(subject),
+        ),
+    }
+}
+
+fn op_name(need: i32) -> &'static str {
+    if need == libc::R_OK {
+        "read"
+    } else if need == libc::W_OK {
+        "write"
+    } else if need == libc::X_OK {
+        "execute"
+    } else if need == (libc::W_OK | libc::X_OK) {
+        "write+execute"
+    } else {
+        "access"
+    }
+}
+
+pub fn subject_label(s: &Subject) -> String {
+    match &s.name {
+        Some(n) => format!("{n}({})", s.uid),
+        None => format!("uid {}", s.uid),
+    }
+}
+
+pub fn subject_acl_spec(s: &Subject) -> String {
+    match &s.name {
+        Some(n) => n.clone(),
+        None => s.uid.to_string(),
+    }
+}
+
+fn cross_check(path: &Path, need: i32, model: &PermResult) -> CrossCheck {
+    let cpath = match std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
+        Ok(c) => c,
+        Err(_) => {
+            return CrossCheck {
+                faccessat_agrees: true,
+                errno: None,
+                detail: "path could not be converted for faccessat".into(),
+            };
+        }
+    };
+    let rc = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            cpath.as_ptr(),
+            need as libc::c_int,
+            libc::AT_EACCESS,
+        )
+    };
+    let os_err = (rc != 0).then(std::io::Error::last_os_error);
+    let kernel_ok = rc == 0;
+    let agrees = kernel_ok == model.allowed;
+    let errno = if !agrees {
+        os_err.as_ref().and_then(std::io::Error::raw_os_error)
+    } else {
+        None
+    };
+    CrossCheck {
+        faccessat_agrees: agrees,
+        errno,
+        detail: if agrees {
+            format!(
+                "faccessat agrees ({})",
+                if kernel_ok { "allowed" } else { "denied" }
+            )
+        } else {
+            let err_suffix = os_err
+                .as_ref()
+                .map(|e| format!(" ({e})"))
+                .unwrap_or_default();
+            format!(
+                "faccessat says {}{err_suffix}, model says {} — possible MAC layer or model bug",
+                if kernel_ok { "allowed" } else { "denied" },
+                if model.allowed { "allowed" } else { "denied" },
+            )
+        },
+    }
+}
+
+fn suggest_fix(
+    subject: &Subject,
+    path: &Path,
+    target: &TargetDetail,
+    op: Operation,
+    policy: FixSuggestions,
+) -> (Option<Fix>, Vec<String>) {
+    // Never guess for root — root's denial is either no-x-file or MAC.
+    if subject.uid == 0 || policy == FixSuggestions::Never {
+        return (None, Vec::new());
+    }
+
+    let bit = match op {
+        Operation::Read => "r",
+        Operation::Write => "w",
+        Operation::Execute => "x",
+        Operation::Delete => "wx",
+    };
+
+    // 1. Owner: plain chmod is the idiomatic fix.
+    if subject.uid == target.owner_uid {
+        return (
+            Some(Fix {
+                command: format!("chmod u+{bit} {}", path.display()),
+                caveats: vec![],
+            }),
+            Vec::new(),
+        );
+    }
+
+    // 2. Group member: narrow group grant.
+    if subject.groups.contains(&target.group_gid) {
+        return (
+            Some(Fix {
+                command: format!("setfacl -m g:{}:{bit} {}", target.group_gid, path.display()),
+                caveats: sticky_delete_caveats(target.sticky, target.is_dir, op),
+            }),
+            Vec::new(),
+        );
+    }
+
+    // 3. Named-user grant — check for restricted root-owned targets.
+    let mut caveats = sticky_delete_caveats(target.sticky, target.is_dir, op);
+    let sensitive = target.owner_uid == 0 && (looks_sensitive(path) || (target.mode & 0o077 == 0));
+    if sensitive {
+        let msg = "This file is root-owned and normally restricted. Confirm with the owner before granting.";
+        if policy == FixSuggestions::Safe {
+            let mut notes = caveats;
+            notes.push(format!(
+                "Fix suppressed (--fix-suggestions=safe): {msg} Pass --fix-suggestions=dangerous to show the command."
+            ));
+            return (None, notes);
+        }
+        caveats.push(msg.into());
+    }
+    (
+        Some(Fix {
+            command: format!(
+                "setfacl -m u:{}:{bit} {}",
+                subject_acl_spec(subject),
+                path.display()
+            ),
+            caveats,
+        }),
+        Vec::new(),
+    )
+}
+
+fn sticky_delete_caveats(sticky: bool, is_dir: bool, op: Operation) -> Vec<String> {
+    if sticky && is_dir && matches!(op, Operation::Delete) {
+        vec![
+            "Sticky bit set: this may not allow deletion of files owned by others.".into(),
+            "Only the file owner, directory owner, or root can remove them.".into(),
+        ]
+    } else {
+        vec![]
+    }
+}
+
+fn looks_sensitive(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    matches!(s.as_ref(), "/etc/shadow" | "/etc/gshadow" | "/etc/sudoers")
+        || s.starts_with("/etc/sudoers.d/")
+        || s.contains("/.ssh/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn test_subject(uid: u32, primary_gid: u32, groups: Vec<u32>) -> Subject {
+        Subject {
+            uid,
+            name: Some(format!("user{uid}")),
+            primary_gid,
+            groups,
+            is_current_user: false,
+        }
+    }
+
+    #[test]
+    fn effective_perm_checks_owner_class_without_falling_through() {
+        // Owner has 000 even though group/other have 777: POSIX denies owner.
+        let s = test_subject(1000, 1000, vec![1000, 2000]);
+        let res = effective_perm(&s, 1000, 2000, libc::S_IFREG | 0o077, libc::R_OK);
+        assert!(!res.allowed);
+        assert!(res.detail.contains("owner class"));
+        assert!(res.detail.contains("denies"));
+    }
+
+    #[test]
+    fn subject_acl_spec_omits_uid_parens() {
+        let named = test_subject(1000, 1000, vec![1000]);
+        assert_eq!(subject_label(&named), "user1000(1000)");
+        assert_eq!(subject_acl_spec(&named), "user1000");
+
+        let unnamed = Subject {
+            uid: 1234,
+            name: None,
+            primary_gid: 1234,
+            groups: vec![1234],
+            is_current_user: false,
+        };
+        assert_eq!(subject_label(&unnamed), "uid 1234");
+        assert_eq!(subject_acl_spec(&unnamed), "1234");
+    }
+
+    #[test]
+    fn suggest_fix_uses_chmod_for_owner_and_warns_for_sensitive_root_file() {
+        let s = test_subject(1000, 1000, vec![1000]);
+        let owned = TargetDetail {
+            mode: libc::S_IFREG | 0o644,
+            owner_uid: 1000,
+            group_gid: 1000,
+            posix: PosixBits {
+                owner: 6,
+                group: 4,
+                other: 4,
+            },
+            is_dir: false,
+            sticky: false,
+            setgid: false,
+        };
+        let (owner_fix, owner_notes) = suggest_fix(
+            &s,
+            Path::new("Cargo.toml"),
+            &owned,
+            Operation::Execute,
+            FixSuggestions::Safe,
+        );
+        let owner_fix = owner_fix.unwrap();
+        assert_eq!(owner_fix.command, "chmod u+x Cargo.toml");
+        assert!(owner_fix.caveats.is_empty());
+        assert!(owner_notes.is_empty());
+
+        let shadow = TargetDetail {
+            mode: libc::S_IFREG,
+            owner_uid: 0,
+            group_gid: 0,
+            posix: PosixBits {
+                owner: 0,
+                group: 0,
+                other: 0,
+            },
+            is_dir: false,
+            sticky: false,
+            setgid: false,
+        };
+        let (safe_fix, safe_notes) = suggest_fix(
+            &s,
+            Path::new("/etc/shadow"),
+            &shadow,
+            Operation::Read,
+            FixSuggestions::Safe,
+        );
+        assert!(safe_fix.is_none());
+        assert!(safe_notes.iter().any(|n| n.contains("root-owned")));
+
+        let (dangerous_fix, dangerous_notes) = suggest_fix(
+            &s,
+            Path::new("/etc/shadow"),
+            &shadow,
+            Operation::Read,
+            FixSuggestions::Dangerous,
+        );
+        let dangerous_fix = dangerous_fix.unwrap();
+        assert_eq!(dangerous_fix.command, "setfacl -m u:user1000:r /etc/shadow");
+        assert!(!dangerous_fix.caveats.is_empty());
+        assert!(dangerous_notes.is_empty());
+
+        let (never_fix, never_notes) = suggest_fix(
+            &s,
+            Path::new("Cargo.toml"),
+            &owned,
+            Operation::Execute,
+            FixSuggestions::Never,
+        );
+        assert!(never_fix.is_none());
+        assert!(never_notes.is_empty());
+    }
+
+    #[test]
+    fn explain_adds_dir_read_note_and_rejects_delete_on_file() {
+        let dir_report = explain(&ExplainArgs {
+            path: PathBuf::from("src"),
+            as_user: None,
+            op: Operation::Read,
+            json: false,
+            fix_suggestions: FixSuggestions::Safe,
+        })
+        .expect("explain src should succeed");
+        assert!(
+            dir_report
+                .notes
+                .iter()
+                .any(|n| n.contains("x on this directory is additionally required"))
+        );
+
+        let err = explain(&ExplainArgs {
+            path: PathBuf::from("Cargo.toml"),
+            as_user: None,
+            op: Operation::Delete,
+            json: false,
+            fix_suggestions: FixSuggestions::Safe,
+        })
+        .expect_err("delete on non-directory should fail");
+        assert!(err.to_string().contains("not a directory"));
+    }
+
+    #[test]
+    fn effective_perm_checks_group_before_other() {
+        let s = test_subject(1000, 1000, vec![1000, 2000]);
+        let res = effective_perm(&s, 999, 2000, libc::S_IFREG | 0o707, libc::R_OK);
+        assert!(!res.allowed);
+        assert!(res.detail.contains("group class"));
+    }
+
+    #[test]
+    fn effective_perm_root_needs_x_on_file_but_not_dir() {
+        let root = test_subject(0, 0, vec![0]);
+        let file_res = effective_perm(&root, 1000, 1000, libc::S_IFREG | 0o600, libc::X_OK);
+        assert!(!file_res.allowed);
+
+        let dir_res = effective_perm(&root, 1000, 1000, libc::S_IFDIR, libc::X_OK);
+        assert!(dir_res.allowed);
+    }
+
+    #[test]
+    fn delete_requires_both_write_and_execute() {
+        let s = test_subject(1000, 1000, vec![1000]);
+        let need = Operation::Delete.required_bit();
+        assert!(!effective_perm(&s, 1000, 1000, libc::S_IFDIR | 0o500, need).allowed);
+        assert!(effective_perm(&s, 1000, 1000, libc::S_IFDIR | 0o700, need).allowed);
+    }
+
+    #[test]
+    fn explain_walks_ancestors_for_relative_path() {
+        let args = ExplainArgs {
+            path: PathBuf::from("Cargo.toml"),
+            as_user: None,
+            op: Operation::Read,
+            json: false,
+            fix_suggestions: FixSuggestions::Safe,
+        };
+        let report = explain(&args).expect("explain Cargo.toml should succeed");
+        assert!(report.decision.is_allowed());
+        assert!(report.path_walk.len() > 1);
+        assert!(
+            report
+                .cross_check
+                .as_ref()
+                .is_some_and(|c| c.faccessat_agrees)
+        );
+    }
+
+    #[test]
+    fn explain_notes_missing_x_on_directory_read() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("perm-test-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir(&dir);
+        std::fs::create_dir(&dir).expect("create temp dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000 temp dir");
+
+        let report = explain(&ExplainArgs {
+            path: dir.clone(),
+            as_user: None,
+            op: Operation::Read,
+            json: false,
+            fix_suggestions: FixSuggestions::Safe,
+        });
+
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir(&dir);
+
+        let report = report.expect("explain temp dir should succeed");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("Even if r were granted, access would still require x on"))
+        );
+    }
+}
