@@ -296,9 +296,9 @@ fn format_verdict_detail(
         let effective_perms = raw_perms & m;
         return format!(
             "{entry_label} ({}) masked to ({}) by ACL mask ({}) — denies {want} for {}",
-            format_rwx(raw_perms),
-            format_rwx(effective_perms),
-            format_rwx(m),
+            format_perms(raw_perms, true),
+            format_perms(effective_perms, true),
+            format_perms(m, true),
             subject_label(subject),
         );
     }
@@ -307,13 +307,13 @@ fn format_verdict_detail(
     match mask {
         Some(m) => format!(
             "{entry_label} ({}, mask {}) {verb} {want} for {}",
-            format_rwx(raw_perms),
-            format_rwx(m),
+            format_perms(raw_perms, true),
+            format_perms(m, true),
             subject_label(subject),
         ),
         None => format!(
             "{entry_label} ({}) {verb} {want} for {}",
-            format_rwx(raw_perms),
+            format_perms(raw_perms, true),
             subject_label(subject),
         ),
     }
@@ -336,25 +336,14 @@ fn group_entry_label(entry: &AclEntry, file_gid: u32) -> String {
     }
 }
 
-pub fn format_rwx(perms: u8) -> String {
-    format!(
-        "{}{}{}",
-        if perms & 4 != 0 { 'r' } else { '-' },
-        if perms & 2 != 0 { 'w' } else { '-' },
-        if perms & 1 != 0 { 'x' } else { '-' },
-    )
-}
-
-pub fn format_setfacl_perms(perms: u8) -> String {
+pub fn format_perms(perms: u8, include_dashes: bool) -> String {
     let mut s = String::with_capacity(3);
-    if perms & 4 != 0 {
-        s.push('r');
-    }
-    if perms & 2 != 0 {
-        s.push('w');
-    }
-    if perms & 1 != 0 {
-        s.push('x');
+    for (bit, ch) in [(4, 'r'), (2, 'w'), (1, 'x')] {
+        if perms & bit != 0 {
+            s.push(ch);
+        } else if include_dashes {
+            s.push('-');
+        }
     }
     if s.is_empty() {
         s.push('-');

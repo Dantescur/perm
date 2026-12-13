@@ -15,21 +15,7 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
     let meta = match std::fs::metadata(&args.path) {
         Ok(m) => m,
         Err(e) => {
-            return Ok(Report {
-                subject,
-                path: args.path.clone(),
-                operation: args.op,
-                decision: Decision::Denied {
-                    reason: DenyReason::NotFound,
-                    rule: format!("stat failed: {e}"),
-                },
-                path_walk: Vec::new(),
-                target: None,
-                cross_check: None,
-                policy_layer: None,
-                fix: None,
-                notes: vec!["Path could not be stat'd.".into()],
-            });
+            return Ok(Report::not_found(subject, args.path.clone(), args.op, &e));
         }
     };
 
@@ -74,16 +60,17 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
             ),
         };
         if args.fix_suggestions != FixSuggestions::Never {
-            report.fix = Some(Fix {
-                command: format!(
+            report.fix = Some(FixSuggestion {
+                command: Some(format!(
                     "setfacl -m u:{}:x {}",
                     subject_acl_spec(&subject),
                     bad.display()
-                ),
+                )),
                 caveats: vec![
                     "Prefer setfacl over `chmod o+x` — the latter widens access for every user."
                         .into(),
                 ],
+                suppressed: false,
             });
         }
         return Ok(report);
@@ -376,7 +363,7 @@ struct FixContext<'a> {
     effective_mask: Option<u8>,
 }
 
-fn suggest_fix(ctx: &FixContext<'_>) -> (Option<Fix>, Vec<String>) {
+fn suggest_fix(ctx: &FixContext<'_>) -> (Option<FixSuggestion>, Vec<String>) {
     let FixContext {
         subject,
         path,
@@ -413,9 +400,10 @@ fn suggest_fix(ctx: &FixContext<'_>) -> (Option<Fix>, Vec<String>) {
     // 1. Owner: plain chmod is the idiomatic fix (ACL mask does not apply to owner).
     if subject.uid == target.owner_uid {
         return (
-            Some(Fix {
-                command: format!("chmod u+{bit} {}", path.display()),
+            Some(FixSuggestion {
+                command: Some(format!("chmod u+{bit} {}", path.display())),
                 caveats: vec![],
+                suppressed: false,
             }),
             Vec::new(),
         );
@@ -427,7 +415,7 @@ fn suggest_fix(ctx: &FixContext<'_>) -> (Option<Fix>, Vec<String>) {
     //    and mention widening the mask as an explicit caveat.
     if masked_by_acl {
         let needed_mask = effective_mask.unwrap_or(0) | ((op.required_bit() as u8) & 0o7);
-        let mask_str = acl::format_setfacl_perms(needed_mask);
+        let mask_str = acl::format_perms(needed_mask, false);
         let mut caveats = sticky_delete_caveats(target.sticky, target.is_dir, op);
         caveats.push(format!(
             "Denied by ACL mask — alternatively widen the mask with `setfacl -m m::{mask_str} {}` (caution: widens effective permissions for all group and named ACL entries).",
@@ -441,9 +429,10 @@ fn suggest_fix(ctx: &FixContext<'_>) -> (Option<Fix>, Vec<String>) {
         let group_spec = groups::lookup_group_name(target.group_gid)
             .unwrap_or_else(|| target.group_gid.to_string());
         return (
-            Some(Fix {
-                command: format!("setfacl -m g:{group_spec}:{bit} {}", path.display()),
+            Some(FixSuggestion {
+                command: Some(format!("setfacl -m g:{group_spec}:{bit} {}", path.display())),
                 caveats: sticky_delete_caveats(target.sticky, target.is_dir, op),
+                suppressed: false,
             }),
             Vec::new(),
         );
@@ -461,25 +450,32 @@ fn finish_named_user_fix(
     policy: FixSuggestions,
     sensitive: bool,
     mut caveats: Vec<String>,
-) -> (Option<Fix>, Vec<String>) {
+) -> (Option<FixSuggestion>, Vec<String>) {
     if sensitive {
-        let msg = "This file is root-owned and normally restricted. Confirm with the owner before granting.";
+        caveats.push(
+            "This file is root-owned and normally restricted. Confirm with the owner before granting."
+                .into(),
+        );
         if policy == FixSuggestions::Safe {
-            caveats.push(format!(
-                "Fix suppressed (--fix-suggestions=safe): {msg} Pass --fix-suggestions=dangerous to show the command."
-            ));
-            return (None, caveats);
+            return (
+                Some(FixSuggestion {
+                    command: None,
+                    caveats,
+                    suppressed: true,
+                }),
+                Vec::new(),
+            );
         }
-        caveats.push(msg.into());
     }
     (
-        Some(Fix {
-            command: format!(
+        Some(FixSuggestion {
+            command: Some(format!(
                 "setfacl -m u:{}:{bit} {}",
                 subject_acl_spec(subject),
                 path.display()
-            ),
+            )),
             caveats,
+            suppressed: false,
         }),
         Vec::new(),
     )
@@ -573,7 +569,8 @@ mod tests {
             effective_mask: None,
         });
         let owner_fix = owner_fix.unwrap();
-        assert_eq!(owner_fix.command, "chmod u+x Cargo.toml");
+        assert_eq!(owner_fix.command.as_deref(), Some("chmod u+x Cargo.toml"));
+        assert!(!owner_fix.suppressed);
         assert!(owner_fix.caveats.is_empty());
         assert!(owner_notes.is_empty());
 
@@ -601,8 +598,11 @@ mod tests {
             masked_by_acl: false,
             effective_mask: None,
         });
-        assert!(safe_fix.is_none());
-        assert!(safe_notes.iter().any(|n| n.contains("root-owned")));
+        let safe_fix = safe_fix.expect("suppressed FixSuggestion should be present");
+        assert!(safe_fix.suppressed);
+        assert!(safe_fix.command.is_none());
+        assert!(safe_fix.caveats.iter().any(|n| n.contains("root-owned")));
+        assert!(safe_notes.is_empty());
 
         let (dangerous_fix, dangerous_notes) = suggest_fix(&FixContext {
             subject: &s,
@@ -615,7 +615,11 @@ mod tests {
             effective_mask: None,
         });
         let dangerous_fix = dangerous_fix.unwrap();
-        assert_eq!(dangerous_fix.command, "setfacl -m u:user1000:r /etc/shadow");
+        assert!(!dangerous_fix.suppressed);
+        assert_eq!(
+            dangerous_fix.command.as_deref(),
+            Some("setfacl -m u:user1000:r /etc/shadow")
+        );
         assert!(!dangerous_fix.caveats.is_empty());
         assert!(dangerous_notes.is_empty());
 
@@ -657,7 +661,11 @@ mod tests {
             effective_mask: Some(4),
         });
         let mask_fix = mask_fix.unwrap();
-        assert_eq!(mask_fix.command, "setfacl -m u:user1000:w /tmp/masked");
+        assert!(!mask_fix.suppressed);
+        assert_eq!(
+            mask_fix.command.as_deref(),
+            Some("setfacl -m u:user1000:w /tmp/masked")
+        );
         assert!(
             mask_fix
                 .caveats
@@ -896,7 +904,11 @@ mod tests {
             } if rule.contains("ACL mask")
         ));
         let fix = nobody_write.fix.expect("fix for masked ACL denial");
-        assert!(fix.command.starts_with("setfacl -m u:"));
+        assert!(
+            fix.command
+                .as_deref()
+                .is_some_and(|c| c.starts_with("setfacl -m u:"))
+        );
         assert!(fix.caveats.iter().any(|c| c.contains("setfacl -m m::rw")));
 
         let _ = std::fs::remove_file(&file);

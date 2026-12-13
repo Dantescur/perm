@@ -1,4 +1,4 @@
-use crate::acl::{AclEntry, AclTag, format_rwx};
+use crate::acl::{AclEntry, AclTag, format_perms};
 use crate::groups::{lookup_group_name, lookup_user_name};
 use crate::model::{Decision, DenyReason, Report};
 use crate::resolve::subject_label;
@@ -64,7 +64,15 @@ pub fn render(r: &Report) {
 
     if let Some(f) = &r.fix {
         println!();
-        println!("  fix: {}", f.command);
+        match &f.command {
+            Some(cmd) => println!("  fix: {cmd}"),
+            None if f.suppressed => {
+                println!(
+                    "  fix: (suppressed under --fix-suggestions=safe; pass --fix-suggestions=dangerous to show)"
+                );
+            }
+            None => {}
+        }
         for caveat in &f.caveats {
             println!("       note: {caveat}");
         }
@@ -76,7 +84,7 @@ pub fn render(r: &Report) {
 }
 
 fn format_acl_entry(entry: &AclEntry) -> String {
-    let perms = format_rwx(entry.perms);
+    let perms = format_perms(entry.perms, true);
     match entry.tag {
         AclTag::UserObj => format!("user::{perms}"),
         AclTag::User => {

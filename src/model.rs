@@ -14,8 +14,33 @@ pub struct Report {
     pub target: Option<TargetDetail>,
     pub cross_check: Option<CrossCheck>,
     pub policy_layer: Option<String>,
-    pub fix: Option<Fix>,
+    pub fix: Option<FixSuggestion>,
     pub notes: Vec<String>,
+}
+
+impl Report {
+    pub fn not_found(
+        subject: Subject,
+        path: PathBuf,
+        operation: Operation,
+        err: &std::io::Error,
+    ) -> Self {
+        Self {
+            subject,
+            path,
+            operation,
+            decision: Decision::Denied {
+                reason: DenyReason::NotFound,
+                rule: format!("stat failed: {err}"),
+            },
+            path_walk: Vec::new(),
+            target: None,
+            cross_check: None,
+            policy_layer: None,
+            fix: None,
+            notes: vec!["Path could not be stat'd.".into()],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -88,7 +113,8 @@ pub struct CrossCheck {
 }
 
 #[derive(Debug, Serialize)]
-pub struct Fix {
-    pub command: String,
+pub struct FixSuggestion {
+    pub command: Option<String>,
     pub caveats: Vec<String>,
+    pub suppressed: bool,
 }
