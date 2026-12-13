@@ -2,6 +2,11 @@
 name = "perm"
 version = "0.1.0"
 edition = "2024"
+description = "Explain Linux POSIX and ACL file permissions, traversal checks, and safe fix commands"
+repository = "https://github.com/Dantescur/perm"
+readme = "README.md"
+keywords = ["linux", "permissions", "posix", "acl", "cli"]
+categories = ["command-line-utilities", "os::unix-apis"]
 
 [dependencies]
 anyhow = "1.0.105"
