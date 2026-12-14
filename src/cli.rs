@@ -31,6 +31,10 @@ pub struct ExplainArgs {
     #[arg(long)]
     pub json: bool,
 
+    /// Inspect a symlink itself instead of the file it points to (lstat semantics).
+    #[arg(long)]
+    pub no_follow: bool,
+
     /// Control which fix commands are suggested.
     #[arg(long, value_enum, default_value_t = FixSuggestions::Safe)]
     pub fix_suggestions: FixSuggestions,

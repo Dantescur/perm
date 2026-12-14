@@ -21,11 +21,12 @@ pub fn render(r: &Report) {
     if let Some(t) = &r.target {
         println!();
         println!(
-            "  target: mode {:04o} uid {} gid {}{}{}",
+            "  target: mode {:04o} uid {} gid {}{}{}{}",
             t.mode & 0o7777,
             t.owner_uid,
             t.group_gid,
             if t.is_dir { " dir" } else { "" },
+            if t.is_symlink { " symlink" } else { "" },
             if t.sticky { " sticky" } else { "" },
         );
         println!(
@@ -35,6 +36,16 @@ pub fn render(r: &Report) {
         if let Some(acl) = &t.acl {
             println!(
                 "          acl ({} entries, mask={}):",
+                acl.entries.len(),
+                if acl.has_mask { "yes" } else { "no" },
+            );
+            for entry in &acl.entries {
+                println!("            {}", format_acl_entry(entry));
+            }
+        }
+        if let Some(acl) = &t.default_acl {
+            println!(
+                "          default acl ({} entries, mask={}):",
                 acl.entries.len(),
                 if acl.has_mask { "yes" } else { "no" },
             );

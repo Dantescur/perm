@@ -11,8 +11,23 @@ use crate::pathwalk;
 pub fn explain(args: &ExplainArgs) -> Result<Report> {
     let subject = groups::resolve_subject(args.as_user.as_deref())?;
 
+    // Detect whether the inspected path itself is a symlink. `symlink_metadata`
+    // never follows, so this works regardless of --no-follow.
+    let is_symlink = std::fs::symlink_metadata(&args.path)
+        .is_ok_and(|m| m.file_type().is_symlink());
+    let symlink_target = if is_symlink {
+        std::fs::read_link(&args.path).ok()
+    } else {
+        None
+    };
+
     // The thing we're testing.
-    let meta = match std::fs::metadata(&args.path) {
+    let stat = if args.no_follow {
+        std::fs::symlink_metadata(&args.path)
+    } else {
+        std::fs::metadata(&args.path)
+    };
+    let meta = match stat {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             return explain_stat_permission_denied(args, subject, &e);
@@ -65,7 +80,20 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
     let sticky = mode & 0o1000 != 0;
     let setgid = mode & 0o2000 != 0;
 
-    let acl = acl::read_acl(&args.path).ok().flatten();
+    let acl = if args.no_follow {
+        acl::read_acl_nofollow(&args.path)
+    } else {
+        acl::read_acl(&args.path)
+    }
+    .ok()
+    .flatten();
+    // Default ACLs only exist on directories. Following a symlink to a directory
+    // reads the target's default ACL, which is what the kernel would use.
+    let default_acl = if is_dir {
+        acl::read_default_acl(&args.path).ok().flatten()
+    } else {
+        None
+    };
     let target = TargetDetail {
         mode,
         owner_uid: uid,
@@ -76,14 +104,19 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
             other: (mode & 7) as u8,
         },
         is_dir,
+        is_symlink,
+        symlink_target: symlink_target.clone(),
         sticky,
         setgid,
         acl,
+        default_acl,
     };
 
     let need = args.op.required_bit();
-    let (verdict, masked_by_acl, effective_mask) =
-        eval_access(target.acl.as_ref(), &subject, uid, gid, mode, need);
+    // Compute r/w/x once and derive the requested operation from that, instead
+    // of re-evaluating ACLs and POSIX bits for each bit we care about.
+    let access = eval_access_all(target.acl.as_ref(), &subject, uid, gid, mode);
+    let (verdict, masked_by_acl, effective_mask) = access.for_op(args.op).into_parts();
 
     let mount = inspect_mount_flags(&args.path);
     let ro_blocks = mount.is_some_and(|m| m.read_only)
@@ -101,7 +134,12 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
     // are enforced at execve/unlink time rather than by faccessat.
     if subject.is_current_user {
         let model_for_faccessat = verdict.allowed && !ro_blocks;
-        report.cross_check = Some(cross_check(&args.path, need, model_for_faccessat));
+        report.cross_check = Some(cross_check(
+            &args.path,
+            need,
+            model_for_faccessat,
+            args.no_follow,
+        ));
     }
 
     if verdict.allowed {
@@ -193,11 +231,7 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
                 .into(),
         );
     }
-    if is_dir
-        && !eval_access(target.acl.as_ref(), &subject, uid, gid, mode, libc::X_OK)
-            .0
-            .allowed
-    {
+    if is_dir && !access.execute.result.allowed {
         match args.op {
             Operation::Read => report.notes.push(format!(
                 "Even if r were granted, access would still require x on {}.",
@@ -209,6 +243,25 @@ pub fn explain(args: &ExplainArgs) -> Result<Report> {
             )),
             Operation::Execute | Operation::Delete => {}
         }
+    }
+    if let Some(link) = &target.symlink_target {
+        if args.no_follow {
+            report.notes.push(format!(
+                "Inspecting the symlink itself (-> {}); symlink mode bits are not enforced by the kernel — parent traversal governs resolution, and path operations follow the link unless an l* syscall is used.",
+                link.display()
+            ));
+        } else {
+            report.notes.push(format!(
+                "Path is a symlink to {}; permissions are evaluated on the link target (use --no-follow to inspect the link itself).",
+                link.display()
+            ));
+        }
+    }
+    if target.default_acl.is_some() {
+        report.notes.push(
+            "Directory has a default ACL: newly created files and subdirectories inherit it (in place of the umask)."
+                .into(),
+        );
     }
     report.target = Some(target);
     if sticky && is_dir && matches!(args.op, Operation::Delete) {
@@ -329,6 +382,7 @@ fn inspect_mount_flags(path: &Path) -> Option<MountFlags> {
     })
 }
 
+#[derive(Clone)]
 pub struct PermResult {
     pub allowed: bool,
     pub detail: String,
@@ -357,6 +411,87 @@ pub fn eval_access(
         );
     }
     (effective_perm(subject, file_uid, file_gid, mode, need), false, None)
+}
+
+/// A single permission bit's verdict, along with whether an ACL mask caused the
+/// denial and the effective mask value.
+#[derive(Clone)]
+pub struct BitVerdict {
+    pub result: PermResult,
+    pub masked_by_acl: bool,
+    pub effective_mask: Option<u8>,
+}
+
+impl BitVerdict {
+    fn into_parts(self) -> (PermResult, bool, Option<u8>) {
+        (self.result, self.masked_by_acl, self.effective_mask)
+    }
+}
+
+/// Read, write, and execute verdicts computed once for a target.
+pub struct AccessEval {
+    read: BitVerdict,
+    write: BitVerdict,
+    execute: BitVerdict,
+}
+
+impl AccessEval {
+    /// Select (or, for delete, combine) the verdict for `op`.
+    pub fn for_op(&self, op: Operation) -> BitVerdict {
+        match op {
+            Operation::Read => self.read.clone(),
+            Operation::Write => self.write.clone(),
+            Operation::Execute => self.execute.clone(),
+            Operation::Delete => {
+                // Deleting an entry needs write+execute on the directory. POSIX
+                // unions matching ACL group entries per bit, so granting each
+                // bit independently and AND-ing them is equivalent (and more
+                // accurate than requiring one entry to carry both bits).
+                let allowed = self.write.result.allowed && self.execute.result.allowed;
+                BitVerdict {
+                    result: PermResult {
+                        allowed,
+                        detail: delete_detail(&self.write, &self.execute),
+                    },
+                    masked_by_acl: self.write.masked_by_acl || self.execute.masked_by_acl,
+                    effective_mask: self.execute.effective_mask.or(self.write.effective_mask),
+                }
+            }
+        }
+    }
+}
+
+fn delete_detail(write: &BitVerdict, execute: &BitVerdict) -> String {
+    match (write.result.allowed, execute.result.allowed) {
+        (true, true) => "delete requires write+execute on the directory; both are granted".into(),
+        (false, true) => write.result.detail.clone(),
+        (true, false) => execute.result.detail.clone(),
+        (false, false) => format!("{}; {}", write.result.detail, execute.result.detail),
+    }
+}
+
+/// Evaluate read, write, and execute access once for `target`.
+pub fn eval_access_all(
+    acl: Option<&acl::Acl>,
+    subject: &Subject,
+    file_uid: u32,
+    file_gid: u32,
+    mode: u32,
+) -> AccessEval {
+    let one = |need: i32| {
+        let (result, masked_by_acl, effective_mask) =
+            eval_access(acl, subject, file_uid, file_gid, mode, need);
+        BitVerdict {
+            result,
+            masked_by_acl,
+            effective_mask,
+        }
+    };
+    AccessEval {
+        read: one(libc::R_OK),
+        write: one(libc::W_OK),
+        execute: one(libc::X_OK),
+    }
 }
 
 /// The single source of truth for POSIX bit semantics in v1.
@@ -413,7 +548,7 @@ pub(crate) fn op_name(need: i32) -> &'static str {
     } else if need == libc::X_OK {
         "execute"
     } else if need == (libc::W_OK | libc::X_OK) {
-        "write+execute"
+        "delete"
     } else {
         "access"
     }
@@ -433,7 +568,7 @@ pub fn subject_acl_spec(s: &Subject) -> String {
     }
 }
 
-fn cross_check(path: &Path, need: i32, model_allowed: bool) -> CrossCheck {
+fn cross_check(path: &Path, need: i32, model_allowed: bool, no_follow: bool) -> CrossCheck {
     let cpath = match std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
         Ok(c) => c,
         Err(_) => {
@@ -444,12 +579,18 @@ fn cross_check(path: &Path, need: i32, model_allowed: bool) -> CrossCheck {
             };
         }
     };
+    let flags = libc::AT_EACCESS
+        | (if no_follow {
+            libc::AT_SYMLINK_NOFOLLOW
+        } else {
+            0
+        });
     let rc = unsafe {
         libc::faccessat(
             libc::AT_FDCWD,
             cpath.as_ptr(),
             need as libc::c_int,
-            libc::AT_EACCESS,
+            flags,
         )
     };
     let os_err = (rc != 0).then(std::io::Error::last_os_error);
@@ -694,9 +835,12 @@ mod tests {
                 other: 4,
             },
             is_dir: false,
+            is_symlink: false,
+            symlink_target: None,
             sticky: false,
             setgid: false,
             acl: None,
+            default_acl: None,
         };
         let (owner_fix, owner_notes) = suggest_fix(&FixContext {
             subject: &s,
@@ -724,9 +868,12 @@ mod tests {
                 other: 0,
             },
             is_dir: false,
+            is_symlink: false,
+            symlink_target: None,
             sticky: false,
             setgid: false,
             acl: None,
+            default_acl: None,
         };
         let (safe_fix, safe_notes) = suggest_fix(&FixContext {
             subject: &s,
@@ -786,9 +933,12 @@ mod tests {
                 other: 0,
             },
             is_dir: false,
+            is_symlink: false,
+            symlink_target: None,
             sticky: false,
             setgid: false,
             acl: None,
+            default_acl: None,
         };
         let (mask_fix, _) = suggest_fix(&FixContext {
             subject: &s,
@@ -838,6 +988,7 @@ mod tests {
             as_user: None,
             op: Operation::Read,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         })
         .expect("explain src should succeed");
@@ -853,6 +1004,7 @@ mod tests {
             as_user: None,
             op: Operation::Delete,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         })
         .expect_err("delete on non-directory should fail");
@@ -892,6 +1044,7 @@ mod tests {
             as_user: None,
             op: Operation::Read,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         };
         let report = explain(&args).expect("explain Cargo.toml should succeed");
@@ -920,6 +1073,7 @@ mod tests {
             as_user: None,
             op: Operation::Read,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         });
 
@@ -954,6 +1108,7 @@ mod tests {
             as_user: None,
             op: Operation::Delete,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         })
         .expect("explain /tmp should succeed");
@@ -993,6 +1148,7 @@ mod tests {
             as_user: None,
             op: Operation::Read,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         })
         .expect("explain read on acl file");
@@ -1016,6 +1172,7 @@ mod tests {
             as_user: None,
             op: Operation::Write,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         })
         .expect("explain write on acl file");
@@ -1032,6 +1189,7 @@ mod tests {
             as_user: Some("65534".into()),
             op: Operation::Write,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         })
         .expect("explain write as 65534 on acl file");
@@ -1083,6 +1241,7 @@ mod tests {
             as_user: None,
             op: Operation::Write,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         })
         .expect("explain write on owner named-acl file");
@@ -1119,6 +1278,7 @@ mod tests {
             as_user: None,
             op: Operation::Read,
             json: false,
+            no_follow: false,
             fix_suggestions: FixSuggestions::Safe,
         });
 
@@ -1151,9 +1311,12 @@ mod tests {
                 other: 5,
             },
             is_dir: false,
+            is_symlink: false,
+            symlink_target: None,
             sticky: false,
             setgid: false,
             acl: None,
+            default_acl: None,
         };
         let (fix, notes) = suggest_fix(&FixContext {
             subject: &s,
@@ -1167,5 +1330,104 @@ mod tests {
         });
         assert!(fix.is_none());
         assert!(notes.iter().any(|n| n.contains("Mount options (ro/noexec)")));
+    }
+
+    #[test]
+    fn explain_detects_symlink_and_no_follow() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir().join(format!("perm-symlink-test-{}", std::process::id()));
+        let target = dir.join("target");
+        let link = dir.join("link");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(&target, b"hello").expect("write target");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod target");
+        symlink(&target, &link).expect("create symlink");
+
+        let followed = explain(&ExplainArgs {
+            path: link.clone(),
+            as_user: None,
+            op: Operation::Read,
+            json: false,
+            no_follow: false,
+            fix_suggestions: FixSuggestions::Safe,
+        })
+        .expect("explain symlink should succeed");
+        let followed_target = followed.target.as_ref().expect("target detail");
+        assert!(followed_target.is_symlink);
+        assert_eq!(followed_target.symlink_target.as_deref(), Some(target.as_path()));
+        assert_eq!(followed_target.mode & 0o7777, 0o640);
+        assert!(
+            followed
+                .notes
+                .iter()
+                .any(|n| n.contains("Path is a symlink to"))
+        );
+
+        let not_followed = explain(&ExplainArgs {
+            path: link.clone(),
+            as_user: None,
+            op: Operation::Read,
+            json: false,
+            no_follow: true,
+            fix_suggestions: FixSuggestions::Safe,
+        })
+        .expect("explain symlink --no-follow should succeed");
+        let link_target = not_followed.target.as_ref().expect("target detail");
+        assert!(link_target.is_symlink);
+        assert_eq!(link_target.mode & 0o7777, 0o777);
+        assert!(
+            not_followed
+                .notes
+                .iter()
+                .any(|n| n.contains("Inspecting the symlink itself"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explain_reads_default_acl_on_directory() {
+        if !have_setfacl() {
+            eprintln!("skipping explain_reads_default_acl_on_directory: setfacl not available");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("perm-default-acl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let status = std::process::Command::new("setfacl")
+            .args(["-d", "-m", "u::rwx,g::r-x,o::r-x"])
+            .arg(&dir)
+            .status()
+            .expect("run setfacl");
+        assert!(status.success(), "setfacl failed");
+
+        let report = explain(&ExplainArgs {
+            path: dir.clone(),
+            as_user: None,
+            op: Operation::Read,
+            json: false,
+            no_follow: false,
+            fix_suggestions: FixSuggestions::Safe,
+        })
+        .expect("explain directory with default acl");
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let default_acl = report
+            .target
+            .as_ref()
+            .and_then(|t| t.default_acl.as_ref())
+            .expect("default ACL should be present");
+        assert_eq!(default_acl.entries.len(), 3);
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("default ACL"))
+        );
     }
 }

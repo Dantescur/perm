@@ -6,6 +6,8 @@ A Linux CLI tool that explains **why** file or directory access is allowed or de
 
 - **Ancestor traversal walk**: Checks execute (`x`) permission on every directory from `/` down to the parent directory.
 - **POSIX.1e ACL support**: Reads `system.posix_acl_access` extended attributes directly and models Linux precedence (`ACL_USER_OBJ` > `ACL_USER` > `ACL_GROUP_OBJ`/`ACL_GROUP` union > `ACL_OTHER`), including `ACL_MASK` masking.
+- **Default ACLs**: Directories are also inspected for `system.posix_acl_default` (the ACL inherited by new entries), including minimal 3-entry default ACLs.
+- **Symlink awareness**: Detects when the inspected path is a symlink and notes whether permissions were evaluated on the link or its target. Pass `--no-follow` to inspect the link itself (`lstat`/`lgetxattr` semantics).
 - **Sticky-bit awareness**: `--op delete` checks `write` + `execute` on the target directory and enforces sticky-bit restrictions for non-owners.
 - **NSS-aware identity resolution**: Uses `getgrouplist(3)`, `getpwuid_r(3)`, `getpwnam_r(3)`, and `getgrgid_r(3)` so LDAP/SSSD groups and names are respected.
 - **Kernel cross-check**: Runs `faccessat(AT_FDCWD, path, mode, AT_EACCESS)` when inspecting the current user to surface MAC (SELinux/AppArmor) or filesystem discrepancies.
@@ -39,6 +41,7 @@ perm explain [OPTIONS] <PATH>
 | `--as <USER>` (alias `--as-user`) | User name or numeric UID to evaluate as | Current user |
 | `--op <OP>` | Operation to test: `read`, `write`, `execute`, `delete` | `read` |
 | `--json` | Emit machine-readable JSON | `false` |
+| `--no-follow` | Inspect a symlink itself instead of the file it points to (`lstat` semantics) | `false` |
 | `--fix-suggestions <POLICY>` | Control suggested fix commands: `safe`, `dangerous`, `never` | `safe` |
 
 ### Exit Codes
@@ -112,6 +115,10 @@ perm explain --json /etc/shadow
 
 ## Notes & Scope
 
-- Designed for Linux (`libc::getxattr` on `system.posix_acl_access` and `faccessat` with `AT_EACCESS`).
-- Path inspection follows symlinks (`stat` semantics).
+- Designed for Linux (`libc::getxattr` on `system.posix_acl_access`/`system.posix_acl_default` and `faccessat` with `AT_EACCESS`).
+- Path inspection follows symlinks by default (`stat` semantics); `--no-follow` inspects the link itself and reports that symlink mode bits are not enforced by the kernel.
 - MAC policies (SELinux, AppArmor) are not parsed directly yet; when active, `cross-check` reports the kernel's denial and raw `errno`.
+
+## License
+
+Licensed under the [MIT License](LICENSE).

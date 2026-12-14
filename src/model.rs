@@ -94,9 +94,14 @@ pub struct TargetDetail {
     pub group_gid: u32,
     pub posix: PosixBits,
     pub is_dir: bool,
+    pub is_symlink: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symlink_target: Option<PathBuf>,
     pub sticky: bool,
     pub setgid: bool,
     pub acl: Option<crate::acl::Acl>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_acl: Option<crate::acl::Acl>,
 }
 
 #[derive(Debug, Serialize)]

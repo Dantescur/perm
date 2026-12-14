@@ -7,7 +7,8 @@ use crate::groups::lookup_group_name;
 use crate::model::Subject;
 use crate::resolve::{op_name, subject_acl_spec, subject_label};
 
-const POSIX_ACL_XATTR_NAME: &[u8] = b"system.posix_acl_access\0";
+const POSIX_ACL_ACCESS_XATTR: &[u8] = b"system.posix_acl_access\0";
+const POSIX_ACL_DEFAULT_XATTR: &[u8] = b"system.posix_acl_default\0";
 const POSIX_ACL_XATTR_VERSION: u32 = 2;
 
 const ACL_USER_OBJ: u16 = 0x0001;
@@ -51,13 +52,39 @@ pub struct AclVerdict {
 /// Read the extended POSIX access ACL from `path` via `system.posix_acl_access`.
 /// Returns `Ok(None)` when the file has only standard POSIX mode bits.
 pub fn read_acl(path: &Path) -> std::io::Result<Option<Acl>> {
+    read_acl_xattr(path, POSIX_ACL_ACCESS_XATTR, false, false)
+}
+
+/// Like [`read_acl`], but does not follow a trailing symlink (`lgetxattr`).
+pub fn read_acl_nofollow(path: &Path) -> std::io::Result<Option<Acl>> {
+    read_acl_xattr(path, POSIX_ACL_ACCESS_XATTR, false, true)
+}
+
+/// Read a directory's default ACL (`system.posix_acl_default`), which controls
+/// the ACL inherited by newly created entries. Minimal 3-entry default ACLs are
+/// meaningful here, so they are retained.
+pub fn read_default_acl(path: &Path) -> std::io::Result<Option<Acl>> {
+    read_acl_xattr(path, POSIX_ACL_DEFAULT_XATTR, true, false)
+}
+
+fn read_acl_xattr(
+    path: &Path,
+    attr_name: &[u8],
+    keep_minimal: bool,
+    no_follow: bool,
+) -> std::io::Result<Option<Acl>> {
     let cpath = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte")
     })?;
-    let attr = POSIX_ACL_XATTR_NAME.as_ptr().cast::<libc::c_char>();
+    let attr = attr_name.as_ptr().cast::<libc::c_char>();
+    let getxattr = if no_follow {
+        libc::lgetxattr
+    } else {
+        libc::getxattr
+    };
 
     loop {
-        let len = unsafe { libc::getxattr(cpath.as_ptr(), attr, std::ptr::null_mut(), 0) };
+        let len = unsafe { getxattr(cpath.as_ptr(), attr, std::ptr::null_mut(), 0) };
         if len < 0 {
             let err = std::io::Error::last_os_error();
             return match err.raw_os_error() {
@@ -73,7 +100,7 @@ pub fn read_acl(path: &Path) -> std::io::Result<Option<Acl>> {
 
         let mut buf = vec![0u8; len as usize];
         let got = unsafe {
-            libc::getxattr(
+            getxattr(
                 cpath.as_ptr(),
                 attr,
                 buf.as_mut_ptr().cast::<libc::c_void>(),
@@ -91,12 +118,12 @@ pub fn read_acl(path: &Path) -> std::io::Result<Option<Acl>> {
             }
         }
         buf.truncate(got as usize);
-        return parse_posix_acl_xattr(&buf);
+        return parse_posix_acl_xattr_with(&buf, keep_minimal);
     }
 }
 
-/// Parse a Linux `system.posix_acl_access` xattr payload.
-pub fn parse_posix_acl_xattr(buf: &[u8]) -> std::io::Result<Option<Acl>> {
+/// Parse a Linux POSIX ACL xattr payload.
+fn parse_posix_acl_xattr_with(buf: &[u8], keep_minimal: bool) -> std::io::Result<Option<Acl>> {
     if buf.len() < 4 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -163,8 +190,14 @@ pub fn parse_posix_acl_xattr(buf: &[u8]) -> std::io::Result<Option<Acl>> {
         });
     }
 
-    // Standard 3-entry ACLs (user_obj, group_obj, other) have no extended semantics.
-    if !has_mask && !has_named {
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    // Standard 3-entry access ACLs (user_obj, group_obj, other) have no extended
+    // semantics. A minimal default ACL, however, is still inherited by new
+    // entries, so callers may ask to retain it.
+    if !has_mask && !has_named && !keep_minimal {
         return Ok(None);
     }
 
@@ -380,7 +413,7 @@ mod tests {
         push_entry(&mut buf, ACL_MASK, 4, u32::MAX);
         push_entry(&mut buf, ACL_OTHER, 0, u32::MAX);
 
-        let acl = parse_posix_acl_xattr(&buf)
+        let acl = parse_posix_acl_xattr_with(&buf, false)
             .expect("valid xattr")
             .expect("extended acl");
         assert!(acl.has_mask);
